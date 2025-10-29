@@ -17,12 +17,12 @@ from urllib3.util.retry import Retry
 class SEOAnalyzer:
     def __init__(self, base_url, max_pages=10, delay=1, specific_urls=None):
         # Configuración de timeouts
-        self.connect_timeout = 17
-        self.read_timeout = 42
-        self.total_timeout = 47
+        self.connect_timeout = 18
+        self.read_timeout = 43
+        self.total_timeout = 48
         self.link_timeout = 7
         self.base_url = base_url
-        self.max_pages = max_pages  # 0 => busquedas limitadas
+        self.max_pages = max_pages  # 1 => busquedas ilimitadas
         self.delay = delay
         self.specific_urls = specific_urls
         self.visited = set()
@@ -546,12 +546,49 @@ class SEOAnalyzer:
                 if not img_type:
                     img_type = 'Desconocido'
 
+                                # Extraer el título de la imagen
+                img_title = img.get('title', '')
+                
+                # Obtener el peso de la imagen
+                img_size = 0
+                img_status = "No funcional"
+                try:
+                    if not img_url.startswith('data:'):
+                        img_response = self.session.head(img_url, timeout=5, allow_redirects=True)
+                        if img_response.status_code == 200:
+                            img_size = int(img_response.headers.get('content-length', 0))
+                            img_status = "Funcional"
+                            
+                            # Si no obtuvimos el tamaño con HEAD, intentar con GET
+                            if img_size == 0:
+                                img_response = self.session.get(img_url, timeout=5, stream=True)
+                                if img_response.status_code == 200:
+                                    img_size = int(img_response.headers.get('content-length', 0))
+                                    img_status = "Funcional"
+                except Exception:
+                    pass
+
+                # Convertir el tamaño a un formato legible
+                if img_size > 0:
+                    if img_size >= 1024 * 1024:
+                        img_size_str = f"{img_size / (1024 * 1024):.2f} MB"
+                    elif img_size >= 1024:
+                        img_size_str = f"{img_size / 1024:.2f} KB"
+                    else:
+                        img_size_str = f"{img_size} B"
+                else:
+                    img_size_str = "Desconocido"
+
                 self.image_records.append({
                     'Página Origen': url,
                     'URL Imagen': img_url,
+                    '¿Tiene Title?': bool(img_title),
+                    'Title': img_title,
                     '¿Tiene ALT?': bool(alt_text),
                     'ALT': alt_text,
-                    'Tipo Imagen': img_type
+                    'Tipo Imagen': img_type,
+                    'Peso': img_size_str,
+                    'Estado': img_status
                 })
            
             # Analizar enlaces en todos los modos
@@ -630,8 +667,8 @@ class SEOAnalyzer:
                         if (self.is_valid_url(full_url) and 
                             full_url not in self.visited and 
                             full_url not in self.to_visit and
-                            (self.max_pages == 0 or len(self.visited) < self.max_pages) and
-                            self.is_running):
+                            self.is_running and
+                            (self.max_pages == 1 or len(self.visited) + len(self.to_visit) < self.max_pages)):
                             self.to_visit.append(full_url)
             
             self.results.append(page_data)
@@ -642,18 +679,30 @@ class SEOAnalyzer:
                 
                 if progress_data['completed'] > 0:
                     avg_time_per_page = elapsed_time / progress_data['completed']
-                    remaining_pages = progress_data['total'] - progress_data['completed']
-                    estimated_time_remaining = avg_time_per_page * remaining_pages
                     
-                    progress_callback(
-                        f"✅ Completado: {url}\n"
-                        f"   📊 Progreso: {progress_data['completed']}/{progress_data['total']} "
-                        f"({progress_data['completed']/progress_data['total']*100:.1f}%)\n"
-                        f"   ⏱️ Tiempo transcurrido: {elapsed_time:.0f}s\n"
-                        f"   ⏳ Tiempo estimado restante: {estimated_time_remaining:.0f}s\n"
-                        f"   📝 Word count: {page_data['Word Count']}",
-                        progress_data
-                    )
+                    # Si es análisis sin límite (max_pages == 1)
+                    if self.max_pages == 1 and not self.specific_urls:
+                        progress_callback(
+                            f"✅ Completado: {url}\n"
+                            f"   📊 Progreso: {progress_data['completed']} páginas analizadas\n"
+                            f"   ⏱️ Tiempo transcurrido: {elapsed_time:.0f}s\n"
+                            f"   📝 Word count: {page_data['Word Count']}\n"
+                            f"   🔄 URLs pendientes: {len(self.to_visit)}",
+                            progress_data
+                        )
+                    else:
+                        # Para análisis con límite o URLs específicas
+                        remaining_pages = progress_data['total'] - progress_data['completed']
+                        estimated_time_remaining = avg_time_per_page * remaining_pages
+                        progress_callback(
+                            f"✅ Completado: {url}\n"
+                            f"   📊 Progreso: {progress_data['completed']}/{progress_data['total']} "
+                            f"({progress_data['completed']/progress_data['total']*100:.1f}%)\n"
+                            f"   ⏱️ Tiempo transcurrido: {elapsed_time:.0f}s\n"
+                            f"   ⏳ Tiempo estimado restante: {estimated_time_remaining:.0f}s\n"
+                            f"   📝 Word count: {page_data['Word Count']}",
+                            progress_data
+                        )
                 else:
                     progress_callback(f"✅ Completado: {url}", progress_data)
             
@@ -684,14 +733,14 @@ class SEOAnalyzer:
     def crawl_site(self, progress_callback=None, completion_callback=None):
         progress_data = {
             'start_time': time.time(),
-            'total': self.max_pages if self.max_pages != 0 else (len(self.to_visit) if self.specific_urls else 0),
+            'total': len(self.to_visit) if self.specific_urls else (self.max_pages if self.max_pages != 1 else float('inf')),
             'completed': 0
         }
         
-        if self.max_pages == 0 and not self.specific_urls:
-            # Para progreso mostrará "0" si es ilimitado
+        if self.max_pages == 1 and not self.specific_urls:
+            # Para progreso mostrará cuando es ilimitado
             if progress_callback:
-                progress_callback("ℹ️ Máx. páginas = 0 (sin límite). El crawler recorrerá todo el dominio hasta agotarse.", progress_data)
+                progress_callback("ℹ️ Máx. páginas = 1 (sin límite). El crawler recorrerá todo el dominio hasta agotarse.", progress_data)
         else:
             if progress_callback:
                 progress_callback(f"📈 Límite de páginas: {self.max_pages}", progress_data)
@@ -706,7 +755,11 @@ class SEOAnalyzer:
         
         start_time = time.time()
         
-        while self.to_visit and (self.max_pages == 0 or len(self.visited) < self.max_pages) and self.is_running:
+        while self.to_visit and self.is_running:
+            # Verificar límite de páginas si no es análisis sin límite
+            if self.max_pages != 1 and len(self.visited) >= self.max_pages:
+                break
+
             url = self.to_visit.popleft()
             
             # Solo analizar URLs que no han sido visitadas
@@ -933,7 +986,7 @@ class SEOAnalyzer:
                 try:
                     if hasattr(self, 'image_records') and self.image_records:
                         img_df = pd.DataFrame(self.image_records)
-                        cols = ['Página Origen', 'URL Imagen', '¿Tiene ALT?', 'ALT']
+                        cols = ['Página Origen', 'URL Imagen', '¿Tiene Title?', 'Title', '¿Tiene ALT?', 'ALT', 'Tipo Imagen', 'Peso', 'Estado']
                         cols_present = [c for c in cols if c in img_df.columns]
                         img_df = img_df[cols_present]
                         img_df.to_excel(writer, sheet_name='Imágenes', index=False)
@@ -970,6 +1023,7 @@ class SEOSpiderGUI:
         # Configurar grid principal
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
+        self.is_dark_mode = False
         
         self.analyzer = None
         self.is_analyzing = False
@@ -978,21 +1032,113 @@ class SEOSpiderGUI:
     
     def setup_ui(self):
         """Configurar interfaz completamente responsiva usando PanedWindow vertical"""
+        """Configurar la interfaz de usuario principal."""
         # Frame principal
         main_frame = ttk.Frame(self.root, padding="10")
         main_frame.grid(row=0, column=0, sticky="nsew")
         main_frame.columnconfigure(0, weight=1)
-        main_frame.rowconfigure(0, weight=1)
+        main_frame.rowconfigure(0, weight=0)  # Fila para la barra superior
+        main_frame.rowconfigure(1, weight=1)  # Fila para el contenido principal
+
+        # Frame para la barra superior (título y botón de tema)
+        header_frame = ttk.Frame(main_frame)
+        header_frame.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        header_frame.columnconfigure(1, weight=1)  # Columna del título se expande
+
+        # Logotipo o ícono (emoji)
+        logo_label = ttk.Label(header_frame, text="🔍", font=('Arial', 16))
+        logo_label.grid(row=0, column=0, padx=(0, 10))
+
+        # Título de la aplicación
+        title_label = ttk.Label(header_frame, 
+                               text="SEO Spider - Analizador de Sitios Web", 
+                               font=('Arial', 12, 'bold'))
+        title_label.grid(row=0, column=1, sticky="w")
+
+        # Botón para cambiar tema con estilo mejorado
+        style = ttk.Style()
+        style.configure('Theme.TButton', padding=5)
+        self.theme_button = ttk.Button(header_frame, 
+                                     text="🌙", 
+                                     command=self.toggle_theme, 
+                                     width=3,
+                                     style='Theme.TButton')
+        self.theme_button.grid(row=0, column=2, sticky="e", padx=(10, 0))
         
         # Paned window vertical (top: notebook, bottom: progreso + botones + log)
         paned = tk.PanedWindow(main_frame, orient=tk.VERTICAL)
         paned.grid(row=0, column=0, sticky="nsew")
+        paned.grid(row=1, column=0, sticky="nsew")
         
         # Top container (notebook)
         top_container = ttk.Frame(paned)
         top_container.columnconfigure(0, weight=1)
         top_container.rowconfigure(0, weight=1)
         
+        # Configurar estilos para ttk
+        self.style = ttk.Style(self.root)
+        self.style.theme_use('clam')  # Usar un tema que permita configurar colores
+        
+        # Estilos iniciales mejorados
+        if self.is_dark_mode:
+            # Tema Oscuro Moderno
+            self.style.configure('TFrame', background='#1E1E1E')
+            self.style.configure('TLabel', 
+                background='#1E1E1E', 
+                foreground='#FFFFFF',
+                font=('Segoe UI', 10))
+            self.style.configure('Header.TLabel',
+                background='#1E1E1E',
+                foreground='#FFFFFF',
+                font=('Segoe UI', 12, 'bold'))
+            self.style.configure('TEntry',
+                fieldbackground='#2D2D2D',
+                foreground='#FFFFFF',
+                borderwidth=1,
+                relief='solid')
+            self.style.configure('TButton',
+                background='#3D3D3D',
+                foreground='#FFFFFF',
+                borderwidth=1,
+                relief='solid',
+                padding=(10, 5))
+            self.style.map('TButton',
+                background=[('active', '#4D4D4D'),
+                           ('pressed', '#2D2D2D')],
+                relief=[('pressed', 'sunken')])
+        else:
+            # Tema Claro Moderno
+            self.style.configure('TFrame', background='#FFFFFF')
+            self.style.configure('TLabel',
+                background='#FFFFFF',
+                foreground='#2C2C2C',
+                font=('Segoe UI', 10))
+            self.style.configure('Header.TLabel',
+                background='#FFFFFF',
+                foreground='#2C2C2C',
+                font=('Segoe UI', 12, 'bold'))
+            self.style.configure('TEntry',
+                fieldbackground='#F5F5F5',
+                foreground='#2C2C2C',
+                borderwidth=1,
+                relief='solid')
+            self.style.configure('TButton',
+                background='#F0F0F0',
+                foreground='#2C2C2C',
+                borderwidth=1,
+                relief='solid',
+                padding=(10, 5))
+            self.style.map('TButton',
+                background=[('active', '#E0E0E0'),
+                           ('pressed', '#D0D0D0')],
+                relief=[('pressed', 'sunken')])
+
+        # Guardar widgets que necesitan cambio de color manual
+        self.widgets_to_style = {
+            'text': [],
+            'paned': [paned]
+        }
+
         # Bottom container (progreso, botones, log)
         bottom_container = ttk.Frame(paned)
         bottom_container.columnconfigure(0, weight=1)
@@ -1003,6 +1149,7 @@ class SEOSpiderGUI:
         # Crear notebook dentro del top_container
         self.notebook = ttk.Notebook(top_container)
         self.notebook.grid(row=0, column=0, sticky="nsew", pady=(0, 10))
+        self.notebook.grid(row=0, column=0, sticky="nsew")
         
         # Pestañas
         self.full_analysis_frame = ttk.Frame(self.notebook)
@@ -1032,7 +1179,128 @@ class SEOSpiderGUI:
         except Exception:
             # si falla no es crítico, paned seguirá con la división por defecto establecida
             pass
-    
+
+        # Aplicar tema inicial
+        self.apply_theme()
+
+    def toggle_theme(self):
+        """Alterna entre el modo claro y oscuro."""
+        self.is_dark_mode = not self.is_dark_mode
+        self.apply_theme()
+
+    def apply_theme(self):
+        """Aplica los colores del tema actual a todos los widgets."""
+        if self.is_dark_mode:
+            self.theme_button.config(text="☀️")
+            # Paleta Oscura Moderna
+            bg_color = '#1E1E1E'        # Fondo principal más oscuro
+            fg_color = '#FFFFFF'        # Texto más brillante
+            entry_bg = '#2D2D2D'        # Fondo de entrada más contrastante
+            entry_fg = '#FFFFFF'        # Texto de entrada más brillante
+            button_bg = '#3D3D3D'       # Botones más distinguibles
+            button_fg = '#FFFFFF'       # Texto de botones más brillante
+            select_bg = '#4D4D4D'       # Color de selección
+            border_color = '#555555'    # Bordes más visibles
+            hover_bg = '#4D4D4D'        # Color al pasar el mouse
+            press_bg = '#2D2D2D'        # Color al presionar
+        else:
+            self.theme_button.config(text="🌙")
+            # Paleta Clara Moderna
+            bg_color = '#FFFFFF'        # Fondo blanco limpio
+            fg_color = '#2C2C2C'        # Texto casi negro
+            entry_bg = '#F5F5F5'        # Fondo de entrada ligeramente gris
+            entry_fg = '#2C2C2C'        # Texto de entrada oscuro
+            button_bg = '#F0F0F0'       # Botones sutilmente diferentes
+            button_fg = '#2C2C2C'       # Texto de botones oscuro
+            select_bg = '#E0E0E0'       # Color de selección
+            border_color = '#D0D0D0'    # Bordes sutiles
+            hover_bg = '#E0E0E0'        # Color al pasar el mouse
+            press_bg = '#D0D0D0'        # Color al presionar
+
+        self.root.config(bg=bg_color)
+
+        # Configurar estilos base
+        self.style.configure('.', background=bg_color, foreground=fg_color)
+        
+        # Frames y contenedores
+        self.style.configure('TFrame', background=bg_color)
+        
+        # Etiquetas
+        self.style.configure('TLabel', 
+            background=bg_color, 
+            foreground=fg_color,
+            font=('Segoe UI', 10))
+            
+        # Etiquetas de encabezado
+        self.style.configure('Header.TLabel',
+            background=bg_color,
+            foreground=fg_color,
+            font=('Segoe UI', 12, 'bold'))
+            
+        # Entradas de texto
+        self.style.configure('TEntry',
+            fieldbackground=entry_bg,
+            foreground=entry_fg,
+            borderwidth=1,
+            relief='solid')
+            
+        # Botones con efectos interactivos
+        self.style.configure('TButton',
+            background=button_bg,
+            foreground=button_fg,
+            borderwidth=1,
+            relief='solid',
+            padding=(10, 5))
+        self.style.map('TButton',
+            background=[('active', hover_bg),
+                       ('pressed', press_bg)],
+            relief=[('pressed', 'sunken')])
+            
+        # Notebook y pestañas
+        self.style.configure('TNotebook', 
+            background=bg_color)
+        self.style.configure('TNotebook.Tab', 
+            background=button_bg,
+            foreground=button_fg,
+            padding=(10, 4))
+        self.style.map('TNotebook.Tab',
+            background=[('selected', bg_color),
+                       ('active', hover_bg)],
+            foreground=[('selected', fg_color)])
+            
+        # Spinbox
+        self.style.configure('TSpinbox',
+            fieldbackground=entry_bg,
+            foreground=entry_fg,
+            background=button_bg,
+            borderwidth=1,
+            relief='solid',
+            arrowsize=12)
+            
+        # Barra de progreso
+        self.style.configure('Horizontal.TProgressbar',
+            background=button_bg,
+            bordercolor=border_color,
+            lightcolor=hover_bg,
+            darkcolor=press_bg)
+
+        # Aplicar a widgets no-ttk
+        for widget in self.widgets_to_style['text']:
+            widget.config(
+                background=entry_bg,
+                foreground=entry_fg,
+                insertbackground=fg_color,
+                selectbackground=select_bg,
+                selectforeground=entry_fg,
+                relief='solid',
+                borderwidth=1)
+                
+        for widget in self.widgets_to_style['paned']:
+            widget.config(
+                background=bg_color,
+                sashwidth=4,
+                sashrelief='raised')
+
     def setup_full_analysis_tab(self):
         """Configurar pestaña de análisis completo"""
         # Configurar grid
@@ -1055,7 +1323,7 @@ class SEOSpiderGUI:
         ttk.Label(url_frame, text="URL del sitio:").grid(row=0, column=0, sticky="w", padx=(0, 10))
         self.url_entry = ttk.Entry(url_frame)
         self.url_entry.grid(row=0, column=1, sticky="ew")
-        self.url_entry.insert(0, "https://")
+        # No insertamos https:// por defecto para evitar que se abra el navegador automáticamente
         
         # Configuración
         config_frame = ttk.Frame(self.full_analysis_frame)
@@ -1064,10 +1332,10 @@ class SEOSpiderGUI:
         config_frame.columnconfigure(3, weight=1)
         
         # Maximo de páginas
-        ttk.Label(config_frame, text="Máx. páginas (0 = sin límite):").grid(row=0, column=0, sticky="w", padx=(0, 5))
+        ttk.Label(config_frame, text="Máx. páginas (1 = sin límite):").grid(row=0, column=0, sticky="w", padx=(0, 5))
         self.max_pages_var = tk.StringVar(value="10")
-        # permitir 0 ahora
-        max_pages_spin = ttk.Spinbox(config_frame, from_=0, to=10000, 
+        # permitir 1 para análisis sin límite
+        max_pages_spin = ttk.Spinbox(config_frame, from_=1, to=10000, 
                                     textvariable=self.max_pages_var, width=8)
         max_pages_spin.grid(row=0, column=1, sticky="w", padx=(0, 20))
         
@@ -1117,6 +1385,7 @@ class SEOSpiderGUI:
         
         # Crear el widget Text con scrollbar
         self.urls_text = tk.Text(text_frame)  # Eliminamos wrap=tk.WORD para mejor manejo de URLs muy largas
+        self.widgets_to_style['text'].append(self.urls_text) # Registrar para cambio de tema
         scrollbar = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.urls_text.yview)
         self.urls_text.configure(yscrollcommand=scrollbar.set)
         
@@ -1173,12 +1442,13 @@ class SEOSpiderGUI:
         button_frame = ttk.Frame(parent)
         button_frame.grid(row=1, column=0, sticky="w", pady=5)
         
-        self.stop_button = ttk.Button(button_frame, 
-                                     text="Detener Análisis", 
-                                     command=self.stop_analysis,
+        # Botón que hace toggle entre Detener / Reanudar (se controla dinámicamente)
+        self.stop_button = ttk.Button(button_frame,
+                                     text="Detener Análisis",
+                                     command=self.toggle_pause_resume,
                                      state=tk.DISABLED)
         self.stop_button.pack(side=tk.LEFT, padx=(0, 10))
-        
+
         self.export_button = ttk.Button(button_frame,
                                        text="Exportar Excel",
                                        command=self.export_report,
@@ -1204,6 +1474,7 @@ class SEOSpiderGUI:
         log_text_frame.rowconfigure(0, weight=1)
         
         self.log_text = tk.Text(log_text_frame, wrap=tk.WORD)  # Eliminamos height fijo
+        self.widgets_to_style['text'].append(self.log_text) # Registrar para cambio de tema
         log_scrollbar = ttk.Scrollbar(log_text_frame, orient=tk.VERTICAL, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=log_scrollbar.set)
         
@@ -1262,11 +1533,22 @@ class SEOSpiderGUI:
         self.specific_analyze_button.config(state=tk.DISABLED)
         self.stop_button.config(state=tk.NORMAL)
         self.export_button.config(state=tk.DISABLED)
+        # Asegurar que el botón toggle esté en modo 'Detener' y deshabilitado hasta iniciar
+        try:
+            self.stop_button.config(text="Detener Análisis", state=tk.NORMAL)
+        except Exception:
+            pass
         
-        # Ajustes si max_pages == 0 lo dejamos como sin limite
-        self.progress['maximum'] = max_pages if max_pages != 0 else self.progress['maximum'] or 1
-        self.progress['value'] = 0
-        self.progress_label.config(text=f"Preparando análisis... (0/{max_pages} - 0%)" if max_pages != 0 else "Preparando análisis... (sin límite)")
+        # Ajustes para el modo sin límite (max_pages == 1)
+        if max_pages == 1:
+            # En modo sin límite, usamos un valor grande para la barra de progreso
+            self.progress['maximum'] = 1000
+            self.progress['value'] = 0
+            self.progress_label.config(text="Preparando análisis... (sin límite)")
+        else:
+            self.progress['maximum'] = max_pages
+            self.progress['value'] = 0
+            self.progress_label.config(text=f"Preparando análisis... (0/{max_pages} - 0%)")
         
         self.analyzer = SEOAnalyzer(base_url, max_pages, delay, specific_urls)
         
@@ -1289,13 +1571,22 @@ class SEOSpiderGUI:
             completed = progress_data['completed']
             total = progress_data['total']
             
-            if total and total > 0:
+            if progress_data.get('total') == 1:  # Modo sin límite
+                # Actualizamos la barra de forma cíclica en modo sin límite
+                current_value = self.progress['value']
+                if current_value >= self.progress['maximum']:
+                    self.progress['value'] = 0
+                else:
+                    self.progress['value'] = current_value + 1
+                
+                # Mostrar solo el número de páginas analizadas
+                self.progress_label.config(text=f"Progreso: {completed} páginas analizadas (análisis sin límite)")
+            elif total and total > 0:
                 percentage = (completed / total) * 100
                 self.progress['value'] = completed
                 self.progress_label.config(text=f"Progreso: {completed}/{total} ({percentage:.1f}%)")
             else:
-                # Modo ilimitado: mostrar solo contadores de completados
-                self.progress_label.config(text=f"Progreso: {completed} páginas analizadas (sin límite)")
+                self.progress_label.config(text=f"Progreso: {completed} páginas analizadas")
                 self.progress['value'] = completed
     
     def analysis_complete(self):
@@ -1313,19 +1604,171 @@ class SEOSpiderGUI:
         self.specific_analyze_button.config(state=tk.NORMAL)
         self.stop_button.config(state=tk.DISABLED)
         self.export_button.config(state=tk.NORMAL)
+        try:
+            # Asegurar que el toggle esté en modo Detener y deshabilitado ya que terminó
+            self.stop_button.config(text="Detener Análisis", state=tk.DISABLED)
+        except Exception:
+            pass
         
         self.progress_label.config(text="Análisis completado ✓")
         self.log_message("✅ Análisis completado. Puedes exportar el reporte en un Excel.")
+
+    def save_snapshot(self):
+        """Guardar snapshot parcial del análisis actual sin interacción del usuario.
+
+        Devuelve la ruta del archivo guardado o None si falla.
+        """
+        if not (self.analyzer and self.analyzer.results):
+            return None
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"snapshot_parcial_{timestamp}.xlsx"
+        try:
+            with pd.ExcelWriter(filename, engine='openpyxl') as writer:
+                # Detalles por página
+                try:
+                    df = pd.DataFrame(self.analyzer.results)
+                    if not df.empty:
+                        df.to_excel(writer, sheet_name='Detalles por Página', index=False)
+                except Exception:
+                    pass
+
+                # Imágenes
+                try:
+                    if hasattr(self.analyzer, 'image_records') and self.analyzer.image_records:
+                        img_df = pd.DataFrame(self.analyzer.image_records)
+                        img_df = img_df.drop_duplicates(subset=['Página Origen', 'URL Imagen'])
+                        img_df.to_excel(writer, sheet_name='Imágenes', index=False)
+                except Exception:
+                    pass
+
+                # Enlaces
+                try:
+                    if hasattr(self.analyzer, 'link_records') and self.analyzer.link_records:
+                        links_df = pd.DataFrame(self.analyzer.link_records)
+                        links_df.to_excel(writer, sheet_name='Enlaces Detallados', index=False)
+                except Exception:
+                    pass
+
+                # Resumen simple
+                try:
+                    summary = {
+                        'Métrica': ['Páginas analizadas', 'Enlaces rotos', 'URLs redirigidas'],
+                        'Valor': [len(self.analyzer.results), len(self.analyzer.broken_links), len(self.analyzer.redirected_urls)]
+                    }
+                    pd.DataFrame(summary).to_excel(writer, sheet_name='Resumen', index=False)
+                except Exception:
+                    pass
+
+            return os.path.abspath(filename)
+        except Exception as e:
+            try:
+                self.log_message(f"❌ Error guardando snapshot: {e}")
+            except Exception:
+                pass
+            return None
     
     def stop_analysis(self):
         """Detener el análisis"""
         if self.analyzer and self.is_analyzing:
+            # Detener el proceso pero mantener el estado (to_visit, visited, results)
             self.analyzer.stop_crawling()
             self.is_analyzing = False
+
+            # Guardar un snapshot automático al detener
+            try:
+                snapshot_path = self.save_snapshot()
+                if snapshot_path:
+                    self.log_message(f"💾 Snapshot parcial guardado: {snapshot_path}")
+            except Exception:
+                pass
+
+            # Permitir reanudar y exportar el estado actual
+            try:
+                # Cambiar texto del botón para indicar que ahora reanudará
+                self.stop_button.config(text="Reanudar Análisis", state=tk.NORMAL)
+            except Exception:
+                pass
+            try:
+                self.export_button.config(state=tk.NORMAL)
+            except Exception:
+                pass
+
+            # Actualizar botones de UI
             self.analyze_button.config(state=tk.NORMAL)
             self.specific_analyze_button.config(state=tk.NORMAL)
-            self.stop_button.config(state=tk.DISABLED)
-            self.log_message("⏹️ Análisis detenido por el usuario")
+            self.log_message("⏹️ Análisis detenido por el usuario — puedes reanudar o exportar los resultados parciales")
+
+    def resume_analysis(self):
+        """Reanudar un análisis previamente detenido.
+
+        Vuelve a activar el crawler manteniendo las colas (to_visit) y resultados anteriores.
+        """
+        # Reutilizamos la lógica de reanudar si existe un analyzer
+        if not self.analyzer:
+            messagebox.showwarning("Advertencia", "No hay análisis previo para reanudar")
+            return
+
+        # Comprobar si hay URLs pendientes en la cola
+        try:
+            pending = bool(self.analyzer.to_visit)
+        except Exception:
+            pending = False
+
+        # Si no hay pendientes, intentar reconstruir la cola a partir de link_records
+        if not pending:
+            added = 0
+            try:
+                for rec in getattr(self.analyzer, 'link_records', []):
+                    try:
+                        target = rec.get('Target URL') or rec.get('Target') or rec.get('target_url')
+                    except Exception:
+                        target = None
+                    if not target:
+                        continue
+                    # Solo reencolar internos y no visitados
+                    tipo = rec.get('Tipo') or rec.get('type') or ''
+                    if (('Interno' in tipo or 'internal' in str(tipo).lower()) and
+                        target not in self.analyzer.visited and
+                        target not in self.analyzer.to_visit and
+                        self.analyzer.is_valid_url(target)):
+                        self.analyzer.to_visit.append(target)
+                        added += 1
+            except Exception:
+                added = 0
+
+            if added == 0:
+                messagebox.showinfo("Info", "No hay URLs pendientes para reanudar")
+                return
+
+        # Reactivar el análisis
+        self.analyzer.is_running = True
+        self.is_analyzing = True
+
+        # Ajustar botones: cambiar el texto del toggle y estado
+        try:
+            self.stop_button.config(text="Detener Análisis", state=tk.NORMAL)
+        except Exception:
+            pass
+        try:
+            self.export_button.config(state=tk.DISABLED)
+        except Exception:
+            pass
+
+        # Lanzar hilo que reanuda la ejecución
+        thread = threading.Thread(target=self.run_analysis)
+        thread.daemon = True
+        thread.start()
+        self.log_message("▶️ Reanudando análisis...")
+
+    def toggle_pause_resume(self):
+        """Función toggle enlazada al botón único: si está corriendo lo detiene, si está detenido lo reanuda."""
+        # Si está analizando, detener
+        if self.is_analyzing:
+            self.stop_analysis()
+        else:
+            # Si no está analizando, intentar reanudar
+            self.resume_analysis()
     
     def log_message(self, message):
         """Añadir mensaje al log"""
@@ -1335,23 +1778,53 @@ class SEOSpiderGUI:
     
     def export_report(self):
         """Exportar reporte a Excel"""
-        if self.analyzer and self.analyzer.results:
-            filename = self.analyzer.generate_report(progress_callback=self.log_message)
-            if filename:
-                messagebox.showinfo("Éxito", f"Reporte guardado como:\n{filename}")
-                folder_path = os.path.dirname(filename)
+        if not (self.analyzer and self.analyzer.results):
+            messagebox.showwarning("Advertencia", "No hay datos para exportar. Ejecuta un análisis primero.")
+            return
+
+        # Si el análisis fue detenido y hay URLs pendientes, confirmar que se exportan resultados parciales
+        try:
+            pending = bool(self.analyzer.to_visit)
+        except Exception:
+            pending = False
+
+        if pending and not self.is_analyzing:
+            confirm = messagebox.askyesno("Exportar resultados parciales",
+                                          "El análisis está detenido y quedan URLs pendientes. ¿Deseas exportar los resultados parciales actuales?")
+            if not confirm:
+                return
+
+        filename = self.analyzer.generate_report(progress_callback=self.log_message)
+        if filename:
+            folder_path = os.path.dirname(os.path.abspath(filename))
+            messagebox.showinfo("Éxito", f"Reporte guardado como:\n{filename}")
+            try:
                 if os.path.exists(folder_path):
+                    os.startfile(folder_path)
+            except Exception as e:
+                if hasattr(self, 'log_message'):
                     try:
-                        os.startfile(folder_path)
+                        self.log_message(f"❌ Error al abrir la carpeta: {str(e)}")
                     except Exception:
                         pass
-        else:
-            messagebox.showwarning("Advertencia", "No hay datos para exportar. Ejecuta un análisis primero.")
 
 def main():
+    # Mensajes de diagnóstico para ayudar a detectar por qué la GUI no aparece
+    try:
+        print("SCRAPER_WEB: iniciando interfaz gráfica...")
+    except Exception:
+        pass
     root = tk.Tk()
     app = SEOSpiderGUI(root)
+    try:
+        print("SCRAPER_WEB: entrando en mainloop()")
+    except Exception:
+        pass
     root.mainloop()
+    try:
+        print("SCRAPER_WEB: mainloop finalizado")
+    except Exception:
+        pass
 
 if __name__ == "__main__":
-    main()
+    main() 

@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['SCRAPER_WEB.py'],
+    ['main.py'],
     pathex=[],
     binaries=[],
     datas=[],
